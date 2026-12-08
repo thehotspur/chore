@@ -1,0 +1,160 @@
+// SPDX-License-Identifier: Apache-2.0
+
+module chore_test
+
+import chore
+import pooka/file
+import pooka/otp
+import pooka/otp/supervisor
+import pooka/string
+import pooka/time
+
+_clean(name: String) -> chore.Store {
+  let path = "build/jobs-" + name + ".sqlite3"
+  let _ = file.delete(path)
+  let store = chore.Store(path)
+  let assert Ok(Nil) = chore.initialize(store)
+  store
+}
+
+test "delayed jobs survive reopening and a duplicate cannot replace their payload" {
+  let store = _clean("delayed")
+  let original = chore.Job("note-1", "index", "original")
+  assert chore.enqueue(store, original, 100, 3) == Ok(True)
+  assert chore.enqueue(
+    store,
+    chore.Job("note-1", "index", "replacement"),
+    5,
+    1
+  ) == Ok(
+    False
+  )
+  let reopened = chore.Store(store.path)
+  assert chore.claim(reopened, 99, 50) == Ok(None)
+  let assert Ok(Some(leased)) = chore.claim(reopened, 100, 50)
+  assert leased.job == original
+  assert chore.claim(store, 101, 50) == Ok(None)
+  assert chore.finish(store, leased, 102, True, 0) == Ok(True)
+  assert chore.status(store, "note-1") == Ok(Some("done"))
+  assert chore.enqueue(store, original, 110, 3) == Ok(False)
+  assert file.delete(store.path) == Ok(Nil)
+}
+
+test "an expired claim is fenced and a retry observes its delay and attempt limit" {
+  let store = _clean("retry")
+  let job = chore.Job("item", "render", "")
+  assert chore.enqueue(store, job, 10, 3) == Ok(True)
+  let assert Ok(Some(first)) = chore.claim(store, 10, 10)
+  let assert Ok(Some(second)) = chore.claim(store, 20, 10)
+  assert second.attempt == 2
+  assert chore.finish(store, first, 21, True, 0) == Ok(False)
+  assert chore.finish(store, second, 21, False, 5) == Ok(True)
+  assert chore.claim(store, 25, 10) == Ok(None)
+  let assert Ok(Some(last)) = chore.claim(store, 26, 10)
+  assert last.attempt == 3
+  assert chore.claim(store, 36, 10) == Ok(None)
+  assert chore.status(store, job.id) == Ok(Some("failed"))
+  assert file.delete(store.path) == Ok(Nil)
+}
+
+test "periodic ticks deduplicate within a slot and skip missed intervals" {
+  let store = _clean("interval")
+  let schedule = chore.Schedule("daily", "sweep", "", 100)
+  assert chore.tick(store, schedule, 15, 2) == Ok(True)
+  assert chore.tick(store, schedule, 50, 2) == Ok(False)
+  assert chore.tick(store, schedule, 310, 2) == Ok(True)
+  let assert Ok(Some(first)) = chore.claim(store, 310, 10)
+  let assert Ok(Some(second)) = chore.claim(store, 310, 10)
+  assert first.job.id == "@schedule:daily:0"
+  assert second.job.id == "@schedule:daily:3"
+  assert chore.claim(store, 310, 10) == Ok(None)
+  assert file.delete(store.path) == Ok(Nil)
+}
+
+test "a supervised worker dispatches due jobs and records completion" {
+  let store = _clean("worker")
+  let got: otp.Subject(String) = otp.new_subject()
+  let child = chore.worker("test_worker", store, [], fn(job) {
+    otp.send(got, job.payload)
+    Ok(Nil)
+  })
+  let assert Ok(tree) = supervisor.start(
+    supervisor.spec(supervisor.Strategy.OneForOne, [child])
+  )
+  let job = chore.Job("hello", "test", "from the queue")
+  assert chore.enqueue(store, job, time.now().milliseconds, 1) == Ok(True)
+  let received = otp.receive(got, 2000)
+  let done = _wait_done(store, job.id, 100)
+  supervisor.shutdown(tree)
+  assert received == Some("from the queue")
+  assert done
+  assert file.delete(store.path) == Ok(Nil)
+}
+
+_wait_done(store: chore.Store, id: String, remaining: Int) -> Bool {
+  match #(chore.status(store, id), remaining) {
+    #(Ok(Some("done")), _) -> True
+    #(_, 0) -> False
+    _ -> {
+      otp.sleep(10)
+      _wait_done(store, id, remaining - 1)
+    }
+  }
+}
+
+test "retention clears only terminal jobs older than the cutoff" {
+  let store = _clean("retention")
+  let done = chore.Job("done", "test", "")
+  let pending = chore.Job("pending", "test", "")
+  let running = chore.Job("running", "test", "")
+  assert chore.enqueue(store, done, 1, 1) == Ok(True)
+  let assert Ok(Some(completed)) = chore.claim(store, 2, 20)
+  assert chore.finish(store, completed, 3, True, 5000) == Ok(True)
+  assert chore.enqueue(store, running, 1, 1) == Ok(True)
+  let assert Ok(Some(_)) = chore.claim(store, 2, 20)
+  assert chore.enqueue(store, pending, 1, 1) == Ok(True)
+  assert chore.prune_completed_before(store, 3) == Ok(0)
+  assert chore.prune_completed_before(store, 4) == Ok(1)
+  assert chore.status(store, running.id) == Ok(Some("running"))
+  assert chore.status(store, pending.id) == Ok(Some("queued"))
+  assert chore.enqueue(store, done, 4, 1) == Ok(True)
+  assert file.delete(store.path) == Ok(Nil)
+}
+
+test "a worker retries a job whose handler fails or crashes" {
+  let store = _clean("failing")
+  let seen: otp.Subject(Int) = otp.new_subject()
+  let fast = chore.WorkerOptions(10, 5000, 10, 1)
+  let child = chore.worker_with("failing_worker", store, [], fast, fn(job) {
+    let attempt = _count(store.path + ".count")
+    otp.send(seen, attempt)
+    match #(job.id, attempt) {
+      #(_, 1) -> Error("not yet")
+      #(_, 2) -> panic as "worse"
+      _ -> Ok(Nil)
+    }
+  })
+  let assert Ok(tree) = supervisor.start(
+    supervisor.spec(supervisor.Strategy.OneForOne, [child])
+  )
+  let job = chore.Job("flaky", "test", "")
+  assert chore.enqueue(store, job, time.now().milliseconds, 3) == Ok(True)
+  let done = _wait_done(store, job.id, 200)
+  supervisor.shutdown(tree)
+  assert done
+  assert otp.receive(seen, 0) == Some(1)
+  assert otp.receive(seen, 0) == Some(2)
+  assert otp.receive(seen, 0) == Some(3)
+  assert file.delete(store.path) == Ok(Nil)
+  assert file.delete(store.path + ".count") == Ok(Nil)
+}
+
+// A counter kept in a file, so it survives the handler crashing.
+_count(path: String) -> Int {
+  let next = match file.read(path) {
+    Ok(text) -> string.length(text) + 1
+    Error(_) -> 1
+  }
+  let assert Ok(Nil) = file.append(path, "x")
+  next
+}

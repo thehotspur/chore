@@ -1,0 +1,450 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//// Chore runs your jobs later, once, from a queue that survives restarts.
+////
+//// The queue is a SQLite file. A job has a stable ID, a kind and a text
+//// payload. Enqueueing the same ID twice keeps the first job, so a retried
+//// request does not do its work twice. A worker leases one job at a time
+//// and hands it to your function; when the function fails, or the worker
+//// dies holding the lease, the job is tried again after a pause, up to its
+//// attempt limit.
+////
+//// The worker is an ordinary supervised OTP child. Start it beside a web
+//// server, or on its own in a process with no listener at all: both read
+//// the same file, so either can stop and start without losing work.
+////
+//// ```pooka
+//// module main
+////
+//// import chore
+//// import pooka/file
+//// import pooka/otp
+//// import pooka/otp/supervisor
+//// import pooka/time
+////
+//// main() {
+////   // Start from nothing, so the example can run again.
+////   let _ = file.delete("jobs.sqlite3")
+////   let queue = chore.Store("jobs.sqlite3")
+////   let assert Ok(Nil) = chore.initialize(queue)
+////
+////   let worker = chore.worker("mailer", queue, [], fn(job: chore.Job) {
+////     echo job.kind + ": " + job.payload
+////     Ok(Nil)
+////   })
+////   let assert Ok(running) = supervisor.start(
+////     supervisor.spec(supervisor.Strategy.OneForOne, [worker])
+////   )
+////
+////   let welcome = chore.Job("welcome:ada", "email", "ada@example.com")
+////   let assert Ok(True) = chore.enqueue(queue, welcome, time.now().milliseconds, 3)
+////   otp.sleep(500)
+////   assert chore.status(queue, "welcome:ada") == Ok(Some("done"))
+////   supervisor.shutdown(running)
+//// }
+//// ```
+////
+//// Jobs may run more than once: after a crash, or when a lease runs out
+//// while the work is still going. Make each job's effects safe to repeat,
+//// for example by passing the job ID to a service as an idempotency key.
+
+module chore
+
+import loggit
+import pooka/int
+import pooka/list
+import pooka/otp
+import pooka/otp/supervisor
+import pooka/time
+import sqliter
+import sqliter/error
+import sqliter/row
+import sqliter/value
+
+/// The queue's SQLite file. Call `initialize` once before using it.
+class Store(path: String)
+
+/// A unit of work. `id` is stable for the same work, `kind` tells your
+/// handler what to do, and `payload` carries its input, often as JSON.
+class Job(id: String, kind: String, payload: String)
+
+/// A leased job, with this attempt's number and the attempt limit. The
+/// attempt number stops a worker that lost its lease from finishing a job
+/// another worker has since taken.
+class Claim(job: Job, attempt: Int, limit: Int)
+
+/// How a worker paces itself, in milliseconds: how long it waits when the
+/// queue is empty (`poll_ms`), how long it may hold a job (`lease_ms`), and
+/// the pause before a failed job is tried again (`retry_ms`). Scheduled jobs
+/// get `schedule_attempts` tries.
+class WorkerOptions(
+  poll_ms: Int,
+  lease_ms: Int,
+  retry_ms: Int,
+  schedule_attempts: Int
+)
+
+/// Poll every 250 ms, lease for a minute, retry after 5 seconds, and try
+/// scheduled jobs three times.
+worker_defaults() -> WorkerOptions {
+  WorkerOptions(250, 60000, 5000, 3)
+}
+
+/// A job that recurs every `every_ms` milliseconds, counted from the Unix
+/// epoch. One job is queued for each interval, however many workers are
+/// running; intervals missed while no worker ran are skipped, not caught
+/// up. Give each schedule its own stable `name`.
+class Schedule(name: String, kind: String, payload: String, every_ms: Int)
+
+/// Create the queue's file and table if they are missing. Safe to call on
+/// every start.
+initialize(store: Store) -> Result(Nil, sqliter.ScopeError(error.Error)) {
+  sqliter.with_connection(
+    sqliter.File(store.path),
+    sqliter.Options(sqliter.Mode.ReadWriteCreate, 1000, True),
+    fn(db) {
+      let _ = sqliter.execute(
+        db,
+        "CREATE TABLE IF NOT EXISTS chore_jobs (" +
+        "id TEXT PRIMARY KEY NOT NULL, kind TEXT NOT NULL, payload TEXT NOT NULL," +
+        "due INTEGER NOT NULL, lease_until INTEGER NOT NULL DEFAULT 0," +
+        "attempts INTEGER NOT NULL DEFAULT 0, attempt_limit INTEGER NOT NULL," +
+        "state TEXT NOT NULL DEFAULT 'queued')",
+        value.none()
+      )?
+      let _ = sqliter.execute(
+        db,
+        "CREATE INDEX IF NOT EXISTS chore_jobs_due ON chore_jobs(state, due, id)",
+        value.none()
+      )?
+      Ok(Nil)
+    }
+  )
+}
+
+/// Queue `job` to run from `due_at` (Unix milliseconds), with up to
+/// `attempts` tries. Answers `Ok(False)` when the ID is already queued,
+/// running or finished: the first job keeps its payload, and its ID cannot
+/// be reused until `prune_completed_before` clears it.
+///
+/// ```pooka
+/// module main
+///
+/// import chore
+/// import pooka/file
+///
+/// main() {
+///   // Start from nothing, so the example can run again.
+///   let _ = file.delete("enqueue.sqlite3")
+///   let queue = chore.Store("enqueue.sqlite3")
+///   let assert Ok(Nil) = chore.initialize(queue)
+///   let job = chore.Job("receipt:17", "receipt", "{\"order\":17}")
+///   assert chore.enqueue(queue, job, 0, 3) == Ok(True)
+///   // The same ID again does nothing.
+///   assert chore.enqueue(queue, job, 0, 3) == Ok(False)
+/// }
+/// ```
+enqueue(store: Store, job: Job, due_at: Int, attempts: Int) -> Result(
+  Bool,
+  sqliter.ScopeError(error.Error)
+) {
+  _with(store, fn(db) {
+    let changes = sqliter.execute(
+      db,
+      "INSERT INTO chore_jobs (id,kind,payload,due,attempt_limit) VALUES (?,?,?,?,?) " +
+      "ON CONFLICT(id) DO NOTHING",
+      value.Positional([
+        value.Text(job.id),
+        value.Text(job.kind),
+        value.Text(job.payload),
+        value.Integer(due_at),
+        value.Integer(int.max(1, attempts))
+      ])
+    )?
+    Ok(changes.total_changes == 1)
+  })
+}
+
+/// Queue the schedule's job for the interval containing `now`, once, even
+/// when several workers tick together. Workers do this for you; call it
+/// yourself when you drive the queue by hand.
+tick(store: Store, schedule: Schedule, now: Int, attempts: Int) -> Result(
+  Bool,
+  sqliter.ScopeError(error.Error)
+) {
+  let assert Ok(slot) = int.divide(now, int.max(1, schedule.every_ms))
+  enqueue(
+    store,
+    Job(
+      "@schedule:" + schedule.name + ":" + int.to_string(slot),
+      schedule.kind,
+      schedule.payload
+    ),
+    now,
+    attempts
+  )
+}
+
+/// Lease the earliest due job for `lease_ms`, or take back one whose
+/// lease ran out. Jobs that used their last attempt and then lost their
+/// lease are marked failed. Workers do this for you; call it yourself to
+/// drive the queue by hand, as tests do.
+///
+/// ```pooka
+/// module main
+///
+/// import chore
+/// import pooka/file
+///
+/// main() {
+///   // Start from nothing, so the example can run again.
+///   let _ = file.delete("claim.sqlite3")
+///   let queue = chore.Store("claim.sqlite3")
+///   let assert Ok(Nil) = chore.initialize(queue)
+///   let assert Ok(True) = chore.enqueue(queue, chore.Job("a", "sweep", ""), 10, 1)
+///   assert chore.claim(queue, 9, 1000) == Ok(None)
+///   let assert Ok(Some(lease)) = chore.claim(queue, 10, 1000)
+///   assert chore.finish(queue, lease, 11, True, 0) == Ok(True)
+///   assert chore.status(queue, "a") == Ok(Some("done"))
+/// }
+/// ```
+claim(store: Store, now: Int, lease_ms: Int) -> Result(
+  Option(Claim),
+  sqliter.ScopeError(error.Error)
+) {
+  _with(store, fn(db) {
+    let _ = sqliter.execute(
+      db,
+      "UPDATE chore_jobs SET state = 'failed', due = lease_until, lease_until = 0 " +
+      "WHERE state = 'running' AND lease_until <= ? AND attempts >= attempt_limit",
+      value.Positional([value.Integer(now)])
+    )?
+    let rows = sqliter.query_as(
+      db,
+      "UPDATE chore_jobs SET state = 'running', attempts = attempts + 1, lease_until = ? " +
+      "WHERE id = (SELECT id FROM chore_jobs " +
+      "WHERE (state = 'queued' AND due <= ?) OR (state = 'running' AND lease_until <= ?) " +
+      "ORDER BY due, id LIMIT 1) RETURNING id, kind, payload, attempts, attempt_limit",
+      value.Positional([
+        value.Integer(now + int.max(1, lease_ms)),
+        value.Integer(now),
+        value.Integer(now)
+      ]),
+      fn(record) {
+        let id = row.text(record, 0)?
+        let kind = row.text(record, 1)?
+        let payload = row.text(record, 2)?
+        let attempt = row.integer(record, 3)?
+        let limit = row.integer(record, 4)?
+        Ok(Claim(Job(id, kind, payload), attempt, limit))
+      }
+    )?
+    Ok(match rows {
+      [job, ..] -> Some(job)
+      [] -> None
+    })
+  })
+}
+
+/// Record how a leased job went. On failure it is queued again after
+/// `retry_ms`, or marked failed if that was its last attempt. Answers
+/// `Ok(False)`, changing nothing, when the lease has run out or another
+/// worker has taken the job since.
+finish(store: Store, claim: Claim, now: Int, success: Bool, retry_ms: Int) -> Result(
+  Bool,
+  sqliter.ScopeError(error.Error)
+) {
+  _with(store, fn(db) {
+    let state = match #(success, claim.attempt >= claim.limit) {
+      #(True, _) -> "done"
+      #(False, True) -> "failed"
+      _ -> "queued"
+    }
+    let due = match state {
+      "queued" -> now + int.max(0, retry_ms)
+      _ -> now
+    }
+    let changes = sqliter.execute(
+      db,
+      "UPDATE chore_jobs SET state = ?, due = ?, lease_until = 0 " +
+      "WHERE id = ? AND state = 'running' AND attempts = ? AND lease_until > ?",
+      value.Positional([
+        value.Text(state),
+        value.Integer(due),
+        value.Text(claim.job.id),
+        value.Integer(claim.attempt),
+        value.Integer(now)
+      ])
+    )?
+    Ok(changes.total_changes == 1)
+  })
+}
+
+/// A job's state: `"queued"`, `"running"`, `"done"` or `"failed"`, or
+/// `None` for an ID the queue has never seen (or has pruned).
+status(store: Store, id: String) -> Result(
+  Option(String),
+  sqliter.ScopeError(error.Error)
+) {
+  _with(store, fn(db) {
+    let rows = sqliter.query_as(
+      db,
+      "SELECT state FROM chore_jobs WHERE id = ?",
+      value.Positional([value.Text(id)]),
+      fn(record) { row.text(record, 0) }
+    )?
+    Ok(match rows {
+      [found, ..] -> Some(found)
+      [] -> None
+    })
+  })
+}
+
+/// Delete done and failed jobs that finished before `cutoff` (Unix
+/// milliseconds), and answer how many went. Their IDs can be queued
+/// again. Keep the cutoff earlier than your longest schedule interval, or a
+/// schedule may run twice in one interval.
+prune_completed_before(store: Store, cutoff: Int) -> Result(
+  Int,
+  sqliter.ScopeError(error.Error)
+) {
+  _with(store, fn(db) {
+    let changes = sqliter.execute(
+      db,
+      "DELETE FROM chore_jobs WHERE state IN ('done', 'failed') AND due < ?",
+      value.Positional([value.Integer(cutoff)])
+    )?
+    Ok(changes.total_changes)
+  })
+}
+
+/// A supervised worker, registered as `name`, that ticks `schedules` and
+/// runs each due job through `handle`. `Ok(Nil)` finishes the job; an
+/// `Error`, or a crash, is logged with its reason and the job is retried.
+/// Initialize the store before starting it.
+///
+/// A handler should finish well within the lease (a minute by default),
+/// and make its effects safe to repeat.
+worker(
+  name: String,
+  store: Store,
+  schedules: List(Schedule),
+  handle: fn(Job) -> Result(Nil, String)
+) -> supervisor.Child {
+  worker_with(name, store, schedules, worker_defaults(), handle)
+}
+
+/// A worker with its own timing.
+///
+/// ```pooka
+/// module main
+///
+/// import chore
+/// import pooka/file
+/// import pooka/otp/supervisor
+///
+/// main() {
+///   // Start from nothing, so the example can run again.
+///   let _ = file.delete("reports.sqlite3")
+///   let queue = chore.Store("reports.sqlite3")
+///   let assert Ok(Nil) = chore.initialize(queue)
+///   let slow = chore.WorkerOptions(1000, 600000, 60000, 3)
+///   let nightly = chore.Schedule("nightly-report", "report", "", 86400000)
+///   let child = chore.worker_with("reports", queue, [nightly], slow, fn(job) {
+///     echo job.id
+///     Ok(Nil)
+///   })
+///   let assert Ok(running) = supervisor.start(
+///     supervisor.spec(supervisor.Strategy.OneForOne, [child])
+///   )
+///   supervisor.shutdown(running)
+/// }
+/// ```
+worker_with(
+  name: String,
+  store: Store,
+  schedules: List(Schedule),
+  options: WorkerOptions,
+  handle: fn(Job) -> Result(Nil, String)
+) -> supervisor.Child {
+  supervisor.worker(name, fn() {
+    Ok(otp.spawn_link(fn() { _poll(store, schedules, options, handle) }))
+  })
+}
+
+_poll(
+  store: Store,
+  schedules: List(Schedule),
+  options: WorkerOptions,
+  handle: fn(Job) -> Result(Nil, String)
+) -> Nil {
+  let now = time.now().milliseconds
+  let _ = list.each(schedules, fn(schedule) {
+    match tick(store, schedule, now, options.schedule_attempts) {
+      Ok(_) -> Nil
+      Error(_) -> _log("Could not enqueue a scheduled job")
+    }
+  })
+  match claim(store, now, options.lease_ms) {
+    Ok(Some(leased)) -> {
+      let success = match loggit.attempt(fn() { handle(leased.job) }) {
+        Ok(Ok(Nil)) -> True
+        Ok(Error(reason)) -> _failed(leased, reason)
+        Error(crash) -> _failed(leased, crash.kind + ": " + crash.reason)
+      }
+      match finish(
+        store,
+        leased,
+        time.now().milliseconds,
+        success,
+        options.retry_ms
+      ) {
+        Ok(True) -> Nil
+        _ -> _log("Could not acknowledge a job")
+      }
+    }
+    Ok(None) -> otp.sleep(int.max(10, options.poll_ms))
+    Error(_) -> {
+      _log("Could not claim a job")
+      otp.sleep(1000)
+    }
+  }
+  _poll(store, schedules, options, handle)
+}
+
+// Say why a job failed, and whether it will be tried again.
+_failed(leased: Claim, reason: String) -> Bool {
+  let next = match leased.attempt >= leased.limit {
+    True -> "giving up"
+    False -> "will retry"
+  }
+  loggit.log(
+    loggit.Level.Warning,
+    "Job failed, " + next,
+    [
+      #("job", leased.job.id),
+      #("kind", leased.job.kind),
+      #(
+        "attempt",
+        int.to_string(leased.attempt) + " of " + int.to_string(leased.limit)
+      ),
+      #("reason", reason)
+    ]
+  )
+  False
+}
+
+_log(message: String) -> Nil {
+  loggit.log(loggit.Level.Warning, message, [])
+}
+
+_with(store: Store, work: fn(sqliter.Connection) -> Result(a, error.Error)) -> Result(
+  a,
+  sqliter.ScopeError(error.Error)
+) {
+  sqliter.with_connection(
+    sqliter.File(store.path),
+    sqliter.Options(sqliter.Mode.ReadWrite, 1000, True),
+    work
+  )
+}
